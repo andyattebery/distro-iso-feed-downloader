@@ -1,0 +1,111 @@
+# User guide
+
+## The three modes
+
+| Command | Selection | Prunes? | Writes state? | Output |
+|---|---|---|---|---|
+| `distro-iso-feed-download` | every key in `select:` | yes | yes | `output_dir` |
+| `distro-iso-feed-download --archive KEY` | one key, **must be in `select:`** | yes | yes | `output_dir` |
+| `distro-iso-feed-download KEY` | one key, **any feed key** | **no** | **no** | cwd, or `-o DIR` |
+
+Selection is a filter and archive-semantics is a flag; they compose. There is no fourth mode.
+
+Useful flags: `--dry-run` (resolve and print, download nothing), `--verify-now` (re-hash
+instead of trusting size+mtime), `--no-prune`, `--no-install-aria2`, `-v`.
+
+Exit codes: `0` all placed or already current · `1` something failed · `2` usage or config
+error · `3` another run holds the lock · `4` preflight failed.
+
+## Configuration reference
+
+Every knob, and the aria2 flag it becomes.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `output_dir` | *(required)* | Where ISOs land. The `.part` files live here too — that is what makes the final rename atomic. |
+| `state_dir` | `<output_dir>/.state` | `state.json`, the parts sidecar, the torrent cache, the lock. |
+| `feed_url` | the public feed | Override the feed source. |
+| `user_agent` | a product token | **Load-bearing.** → `--user-agent` and every httpx request. See below. |
+| `preferred_download_method` | `http` | `http` or `torrent`. Only consulted when the entry supports both. |
+| `prune` | `true` | Delete the version this one replaces — after placement, never before. |
+| `torrent` | `true` | Allow the torrent transport at all. |
+| `gpg` | `true` | Check detached signatures. |
+| `require_verification` | `true` | Refuse to place a file that nothing checked. |
+| `max_concurrent_files` | `3` | → `-j`. A slow file occupies one slot, not the batch. |
+| `per_host` | `1` | → `--max-connection-per-server`. Politeness to donated mirrors. |
+| `segments` | `1` | → `--split`. **aria2 defaults to 5** — this is what actually turns segmentation off. |
+| `min_speed` | `10K` | → `--lowest-speed-limit`. A **hang detector, not a performance floor** — a legitimately slow mirror can deliver 17 KB/s and must not be killed for it. **HTTP only**; it does nothing for BitTorrent. |
+| `stall_seconds` | `1800` | → `--bt-stop-timeout`. The **torrent** stall-abort. |
+| `max_retries` | `2` | → `--max-tries`. |
+| `retry_wait` | `15` | → `--retry-wait`. |
+| `connect_timeout` | `15` | → `--connect-timeout`. There is deliberately **no** wall-clock total: a legitimate 14 GB download over a slow link takes hours. |
+
+Precedence, each layer stating only what it changes:
+
+```
+built-in defaults  →  defaults:  →  distros.<distro>:  →  select["distro:variant"]
+```
+
+A typo in a knob name is an error, not a shrug — the failure mode of a lenient config loader
+is an archive quietly missing an ISO that nobody notices for six months.
+
+## Troubleshooting
+
+### `FORBIDDEN` / 403 on garuda, mx, antix, cachyos, bluestar or q4os
+
+Those 21 entries are hosted on SourceForge, which **rejects aria2's default User-Agent with a
+403**. If you overrode `user_agent`, put it back.
+
+**Do not set a browser User-Agent.** SourceForge responds to `Mozilla/*` with a 141 KB HTML
+page, which would land on disk named `.iso`. The checksum eventually catches it — as a
+confusing integrity failure. Use a neutral product token. The config loader warns you if you
+set something browser-shaped.
+
+### `transport_death (code 5)` on a big ISO that was clearly downloading fine
+
+`min_speed` aborted it. That limit is meant to catch a **hung** download, not a slow one — and
+some redirectors (openSUSE's especially) will route you to a slow mirror. Lower `min_speed`, or
+set it to `1K` if you are on a genuinely slow link.
+
+### Everything fails with `INTEGRITY` right after an upstream release
+
+Probably feed/mirror skew: the feed picked up a new version before the mirror published it (or
+after it rotated past). Wait and re-run. A checksum mismatch on a version that has been *stable*
+for a while is the alarming one.
+
+### `already running (pid N); exiting`
+
+Another run holds the lock on this output directory. A second concurrent run has nothing to add
+and would race on the same `.part` files. The lock is released by the kernel when the process
+dies, so there is never a stale lock to clean up.
+
+### A `.part` file is still there after a failure
+
+Deliberate. On an integrity failure the partial is kept for forensics. On the next run it is
+either resumed (if it is still the current version) or removed (if it is superseded).
+
+A `.part` the tool does not recognise is **never** deleted — it might be a concurrent one-off's
+legitimate in-progress resume. The consequence is that an abandoned one-off partial inside the
+archive directory is never auto-cleaned. Delete it yourself; that is a better failure than a
+heuristic sweep that eats somebody's 9 GB download.
+
+### `tails:iso` refuses to place
+
+Tails publishes **no checksum**, so its GPG signature is the only thing that can check it. If the
+key server is unreachable, nothing verified the file, and `require_verification` (on by default)
+refuses to place it. Re-run later, or set `require_verification: false` if you accept that.
+
+### A rolling image (Tumbleweed, Bazzite, NixOS, KDE neon) seems not to update
+
+Those images keep the **same filename** across every release, so the file's name will never
+change — check `state.json` for the `version`, which does.
+
+## What lives in `state_dir`
+
+| Path | Purpose |
+|---|---|
+| `state.json` | One record per variant: what is on disk, what verified it, when. |
+| `parts.json` | Which artifact each `.part` belongs to. This is what makes deletion *positive* rather than a guess. |
+| `torrents/` | Cached `.torrent` files. |
+| `dht.dat` | aria2's DHT routing table (kept out of `$HOME`). |
+| `.lock` | The flock. The pid inside is for humans; the kernel does the actual exclusion. |

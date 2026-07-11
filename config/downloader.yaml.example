@@ -1,0 +1,25 @@
+# Copy to config/downloader.yaml and edit.
+output_dir: /srv/isos
+
+defaults:
+  # HTTP by default: torrent failure modes (thin swarm, no peers, slow ramp) are
+  # unpredictable and are better opted into than inflicted.
+  preferred_download_method: http
+  prune: true
+
+distros:
+  # Etiquette: these projects run on donated mirrors and publish torrents.
+  ubuntu:
+    preferred_download_method: torrent
+  debian:
+    preferred_download_method: torrent
+
+select:
+  debian:netinst: {}
+  fedora:workstation: {}
+  ubuntu:desktop-lts: {}
+  arch:iso:
+    preferred_download_method: torrent   # Arch's torrent is trackerless; DHT finds peers
+  kali:live: {}                          # torrent-only: no download_url at all
+  opensuse:tumbleweed-dvd: {}            # rolling: the filename never changes
+  bazzite:deck: {}                       # rolling

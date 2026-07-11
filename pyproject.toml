@@ -1,0 +1,49 @@
+[project]
+name = "distro-iso-feed-downloader"
+version = "1.0.0"
+description = "Feed-driven downloader that keeps a directory of current Linux/BSD ISOs, using aria2c"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.28",
+    "ruamel.yaml>=0.18",
+]
+
+[project.scripts]
+distro-iso-feed-download = "distro_iso_feed_downloader.run_download:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/distro_iso_feed_downloader"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+# The experiment scripts are exactly as they were when they produced the numbers in
+# docs/developer.md. Reformatting them would make them harder to compare against what was
+# actually run, which is the only reason they are kept.
+exclude = ["docs/experiments"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.per-file-ignores]
+# Fixtures are captured upstream URLs, checksums and aria2 input files. Wrapping them makes
+# them harder to compare against the real thing, which is the entire point of a fixture.
+"tests/*" = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests"]
+markers = [
+    "integration: needs a real aria2c binary (deselect with '-m \"not integration\"')",
+]
