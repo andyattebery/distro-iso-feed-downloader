@@ -145,11 +145,13 @@ def check_gpg(entry: Entry, part: Path, client: httpx.Client) -> GpgResult:
         # A key-server blip is not an integrity event. Best-effort: warn, don't fail.
         return GpgResult(Verdict.UNVERIFIED, "could not fetch the signing key")
 
-    got = gpgverify.primary_fingerprint(key)
     want = entry.signing_key_fingerprint.upper()
+    got = gpgverify.primary_fingerprint(key)
     if got != want:
-        # The pin exists precisely to catch a swapped key at that URL. Treating this as
-        # best-effort would defeat the only thing the pin is for.
+        # A cheap early reject for a plainly-wrong key. This is NOT the security boundary --
+        # primary_fingerprint reads only the first key in the blob, so an appended attacker key
+        # would slip past it. The real gate is that the pinned fingerprint must be among the
+        # keys that actually produced a good signature (enforced by passing pinned_fpr below).
         return GpgResult(
             Verdict.INVALID, f"the key at {entry.signing_key_url} is {got}, not the pinned {want}"
         )
@@ -159,13 +161,25 @@ def check_gpg(entry: Entry, part: Path, client: httpx.Client) -> GpgResult:
         return GpgResult(Verdict.UNVERIFIED, "could not fetch the signature")
 
     if target is SignatureTarget.IMAGE:
-        # We have the ISO. Do the full check the feed builder cannot -- it never downloads
-        # the image, so it can only check who issued the signature.
-        if gpgverify.verify_detached_path(key, sig, part):
+        # We have the ISO. Do the full check the feed builder cannot -- it never downloads the
+        # image. The pin is enforced inside the call: Proxmox dual-signs, so we accept iff the
+        # PINNED key is among the good signers, not merely that gpg was happy with all of them.
+        if gpgverify.verify_detached_path(key, sig, part, pinned_fpr=want):
             return GpgResult(Verdict.VERIFIED, f"good signature over the image under {want}")
-        return GpgResult(Verdict.INVALID, "the signature over the image does not verify")
+        return GpgResult(Verdict.INVALID, "the pinned key did not sign the image")
 
-    # target is CHECKSUMS: verify the sums file, then attest our checksum against it.
+    # target is CHECKSUMS. The signature is over a checksum file, and that file comes in two
+    # shapes. A clearsigned file (AlmaLinux's CHECKSUM) embeds the signature inline and IS the
+    # `signature_url` -- we already fetched it into `sig`. A detached signature (Debian, Ubuntu,
+    # Rocky, ...) sits at a `.gpg`/`.asc`/... URL and signs a separate sums file.
+    if sig.lstrip().startswith(b"-----BEGIN PGP SIGNED MESSAGE-----"):
+        payload = gpgverify.verify_clearsigned(key, sig, pinned_fpr=want)
+        if payload is None:
+            return GpgResult(Verdict.INVALID, "the pinned key did not sign the checksum file")
+        # attest() must read gpg's verified payload, never the raw document -- otherwise it
+        # would parse checksum lines that nobody signed.
+        return attest(payload, entry)
+
     url = signed_url(entry.signature_url)
     if url is None:
         return GpgResult(
@@ -176,8 +190,8 @@ def check_gpg(entry: Entry, part: Path, client: httpx.Client) -> GpgResult:
     if sums is None:
         return GpgResult(Verdict.UNVERIFIED, f"could not fetch the signed checksum file {url}")
 
-    if not gpgverify.verify_detached(key, sig, sums):
-        return GpgResult(Verdict.INVALID, f"the signature over {url} does not verify")
+    if not gpgverify.verify_detached(key, sig, sums, pinned_fpr=want):
+        return GpgResult(Verdict.INVALID, f"the pinned key did not sign {url}")
 
     return attest(sums.decode("utf-8", "replace"), entry)
 

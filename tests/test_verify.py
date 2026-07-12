@@ -8,9 +8,11 @@ and sign real bytes.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -25,34 +27,67 @@ needs_gpg = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(scope="module")
-def entries(feed_raw):
-    return parse(feed_raw)
+@dataclass
+class Key:
+    """A throwaway signing key, with its fingerprint and both signing modes."""
+
+    pub: bytes
+    fpr: str
+    _home: str
+
+    def _env(self):
+        return {**os.environ, "GNUPGHOME": self._home}
+
+    def sign(self, data: bytes) -> bytes:
+        """A detached signature over `data`."""
+        return subprocess.run(
+            ["gpg", "--batch", "--detach-sign", "--output", "-"],
+            env=self._env(), input=data, capture_output=True, check=True,
+        ).stdout
+
+    def clearsign(self, text: bytes) -> bytes:
+        return subprocess.run(
+            ["gpg", "--batch", "--clearsign", "--output", "-"],
+            env=self._env(), input=text, capture_output=True, check=True,
+        ).stdout
 
 
-@pytest.fixture(scope="module")
-def keypair():
-    """A throwaway signing key. Never touches the user's real keyring."""
+def _make_key(name: str) -> Key:
     home = tempfile.mkdtemp()
     Path(home).chmod(0o700)
     env = {**os.environ, "GNUPGHOME": home}
     subprocess.run(
-        ["gpg", "--batch", "--passphrase", "", "--quick-generate-key", "Test <t@example.invalid>",
+        ["gpg", "--batch", "--passphrase", "", "--quick-generate-key", name,
          "ed25519", "sign", "never"],
         env=env, capture_output=True, check=True, timeout=60,
     )
-    pub = subprocess.run(
-        ["gpg", "--export"], env=env, capture_output=True, check=True
-    ).stdout
+    colons = subprocess.run(
+        ["gpg", "--with-colons", "--list-keys"], env=env, capture_output=True, check=True
+    ).stdout.decode()
+    fpr = re.search(r"^fpr:*([0-9A-F]{40}):", colons, re.M).group(1)
+    pub = subprocess.run(["gpg", "--export"], env=env, capture_output=True, check=True).stdout
+    return Key(pub=pub, fpr=fpr, _home=home)
 
-    def sign(data: bytes) -> bytes:
-        return subprocess.run(
-            ["gpg", "--batch", "--detach-sign", "--output", "-"],
-            env=env, input=data, capture_output=True, check=True,
-        ).stdout
 
-    yield pub, sign
-    shutil.rmtree(home, ignore_errors=True)
+@pytest.fixture(scope="module")
+def keypair():
+    """The pinned key -- 'A'."""
+    k = _make_key("Key A <a@example.invalid>")
+    yield k
+    shutil.rmtree(k._home, ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def key_b():
+    """A second, independent key -- the co-signer / attacker in the multi-sig tests."""
+    k = _make_key("Key B <b@example.invalid>")
+    yield k
+    shutil.rmtree(k._home, ignore_errors=True)
+
+
+@pytest.fixture(scope="module")
+def entries(feed_raw):
+    return parse(feed_raw)
 
 
 # -- the signed-file URL --------------------------------------------------------------
@@ -126,53 +161,126 @@ def test_attest_rejects_a_checksum_that_is_simply_absent(entries):
 
 @needs_gpg
 def test_a_good_signature_over_a_sums_file_verifies(keypair):
-    pub, sign = keypair
     sums = b"deadbeef  thing.iso\n"
-    assert gpgverify.verify_detached(pub, sign(sums), sums) is True
+    assert gpgverify.verify_detached(keypair.pub, keypair.sign(sums), sums, pinned_fpr=keypair.fpr)
 
 
 @needs_gpg
 def test_a_tampered_sums_file_fails(keypair):
-    pub, sign = keypair
-    sig = sign(b"deadbeef  thing.iso\n")
-    assert gpgverify.verify_detached(pub, sig, b"cafebabe  thing.iso\n") is False
+    sig = keypair.sign(b"deadbeef  thing.iso\n")
+    assert not gpgverify.verify_detached(
+        keypair.pub, sig, b"cafebabe  thing.iso\n", pinned_fpr=keypair.fpr
+    )
 
 
 @needs_gpg
 def test_verify_detached_path_checks_a_file_in_place(keypair, tmp_path):
-    """The image path: gpgv streams the ISO where it lies, never copying it."""
-    pub, sign = keypair
+    """The image path: gpg streams the ISO where it lies, never copying it."""
     iso = tmp_path / "big.iso"
     iso.write_bytes(os.urandom(3 * 1024 * 1024))
-    sig = sign(iso.read_bytes())
-
-    assert gpgverify.verify_detached_path(pub, sig, iso) is True
+    sig = keypair.sign(iso.read_bytes())
+    assert gpgverify.verify_detached_path(keypair.pub, sig, iso, pinned_fpr=keypair.fpr)
 
 
 @needs_gpg
 def test_a_single_flipped_byte_is_caught(keypair, tmp_path):
-    pub, sign = keypair
     iso = tmp_path / "big.iso"
     data = bytearray(os.urandom(1024 * 1024))
     iso.write_bytes(data)
-    sig = sign(bytes(data))
+    sig = keypair.sign(bytes(data))
 
     data[len(data) // 2] ^= 0xFF
     iso.write_bytes(bytes(data))
-    assert gpgverify.verify_detached_path(pub, sig, iso) is False
+    assert not gpgverify.verify_detached_path(keypair.pub, sig, iso, pinned_fpr=keypair.fpr)
 
 
 @needs_gpg
-def test_the_wrong_key_does_not_verify(keypair, tmp_path):
-    """The fingerprint pin exists to catch a swapped key at the key URL."""
-    pub, sign = keypair
+def test_the_wrong_key_does_not_verify(keypair, key_b, tmp_path):
+    """The pin exists to catch a swapped key at the key URL."""
     data = b"payload"
-    sig = sign(data)
-    other = subprocess.run(
-        ["gpg", "--batch", "--yes", "--export"], capture_output=True, check=False
-    ).stdout
-    if other and other != pub:
-        assert gpgverify.verify_detached(other, sig, data) is False
+    sig = key_b.sign(data)  # signed by B
+    # Pinning A, with only A's key blob, must reject a signature made by B.
+    assert not gpgverify.verify_detached(keypair.pub, sig, data, pinned_fpr=keypair.fpr)
+
+
+@needs_gpg
+def test_a_multi_signature_file_verifies_under_the_pinned_key(keypair, key_b, tmp_path):
+    """THE Proxmox case, and the bug that started this.
+
+    Proxmox signs each ISO with two keys (the current release key and the previous one). A
+    plain `gpgv` exits non-zero because it cannot verify the second signature, and we used to
+    map that to INVALID and hard-fail a perfectly good ISO. We must accept it: the PINNED key
+    made a good signature over these exact bytes.
+    """
+    iso = tmp_path / "proxmox.iso"
+    iso.write_bytes(os.urandom(2 * 1024 * 1024))
+    # One detached-signature file containing BOTH signatures, exactly like proxmox's .asc.
+    both = keypair.sign(iso.read_bytes()) + key_b.sign(iso.read_bytes())
+
+    # The pinned key (A) is among the signers -> verified, even though B is unknown to A's blob.
+    assert gpgverify.verify_detached_path(keypair.pub, both, iso, pinned_fpr=keypair.fpr)
+    # Sanity: the co-signer's primary is present in the raw signer set, and A's is what we gate on.
+    signers = gpgverify.valid_signers_detached(keypair.pub, both, iso)
+    assert keypair.fpr in signers
+
+
+@needs_gpg
+def test_multi_signature_over_tampered_data_still_fails(keypair, key_b, tmp_path):
+    """The multi-sig relaxation must not weaken tamper detection."""
+    iso = tmp_path / "proxmox.iso"
+    data = bytearray(os.urandom(1024 * 1024))
+    iso.write_bytes(data)
+    both = keypair.sign(bytes(data)) + key_b.sign(bytes(data))
+
+    data[0] ^= 0xFF
+    iso.write_bytes(bytes(data))
+    assert not gpgverify.verify_detached_path(keypair.pub, both, iso, pinned_fpr=keypair.fpr)
+
+
+@needs_gpg
+def test_append_attack_is_rejected(keypair, key_b, tmp_path):
+    """The security hardening. If the key URL served [pinned A] ++ [attacker B], the old pin
+    (which reads only the first key in the blob) passed, the whole blob went into the keyring,
+    and a signature made by B was accepted. Gating on 'a VALIDSIG whose PRIMARY fpr is the pin'
+    rejects it: B's signature has B's primary fingerprint, which is not the pin.
+    """
+    data = b"the iso bytes"
+    iso = tmp_path / "x.iso"
+    iso.write_bytes(data)
+    concatenated_blob = keypair.pub + key_b.pub  # pinned key, attacker key appended
+    sig_by_attacker = key_b.sign(data)
+
+    assert not gpgverify.verify_detached_path(
+        concatenated_blob, sig_by_attacker, iso, pinned_fpr=keypair.fpr
+    )
+
+
+@needs_gpg
+def test_clearsigned_document_round_trips_the_verified_payload(keypair):
+    """AlmaLinux's CHECKSUM is clearsigned, not detached. The payload must come from gpg's
+    own extraction, and only when the pin signed it."""
+    text = b"SHA256 (AlmaLinux-10.2-x86_64-minimal.iso) = deadbeef\n"
+    doc = keypair.clearsign(text)
+
+    payload = gpgverify.verify_clearsigned(keypair.pub, doc, pinned_fpr=keypair.fpr)
+    assert payload is not None
+    assert "AlmaLinux-10.2-x86_64-minimal.iso" in payload
+    assert "deadbeef" in payload
+
+
+@needs_gpg
+def test_clearsigned_tamper_returns_none(keypair):
+    text = b"SHA256 (real.iso) = deadbeef\n"
+    doc = bytearray(keypair.clearsign(text))
+    tampered = bytes(doc).replace(b"deadbeef", b"cafebabe")
+    assert gpgverify.verify_clearsigned(keypair.pub, tampered, pinned_fpr=keypair.fpr) is None
+
+
+@needs_gpg
+def test_clearsigned_wrong_pin_returns_none(keypair, key_b):
+    """Signed by A, but B is pinned -> no payload, so its checksums are never read."""
+    doc = keypair.clearsign(b"SHA256 (x.iso) = deadbeef\n")
+    assert gpgverify.verify_clearsigned(keypair.pub, doc, pinned_fpr=key_b.fpr) is None
 
 
 # -- the torrent post-hash ------------------------------------------------------------
