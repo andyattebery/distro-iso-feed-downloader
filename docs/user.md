@@ -1,5 +1,21 @@
 # User guide
 
+There are two independent things to decide, and they compose: **how you invoke it**, and **what you
+ask it to do**.
+
+## Ways to invoke it
+
+| | Command | Notes |
+|---|---|---|
+| **Installed** | `distro-iso-feed-download …` | `uv tool install git+https://github.com/andyattebery/distro-iso-feed-downloader` |
+| **Nothing installed** | `uvx --from git+https://github.com/andyattebery/distro-iso-feed-downloader distro-iso-feed-download …` | Runs straight from the repo. Append `@1.0.0` to the URL to pin a version. |
+| **Container** | `docker run --rm … ghcr.io/andyattebery/distro-iso-feed-downloader …` | See the README. |
+
+The first two run **on your host, so they need `aria2c` there** — it is installed via your package
+manager on first run, or you get the exact command to run. The container ships it already.
+
+Everything below applies identically to all three.
+
 ## The three modes
 
 | Command | Selection | Prunes? | Writes state? | Output |
@@ -10,8 +26,18 @@
 
 Selection is a filter and archive-semantics is a flag; they compose. There is no fourth mode.
 
-Useful flags: `--dry-run` (resolve and print, download nothing), `--verify-now` (re-hash
-instead of trusting size+mtime), `--no-prune`, `--no-install-aria2`, `-v`.
+Flags:
+
+| Flag | What |
+|---|---|
+| `-c`, `--config FILE` | The config file. **Defaults to `config/downloader.yaml`, relative to the cwd.** The two archive modes need one; a one-off does not. |
+| `-o`, `--output DIR` | Where a one-off lands. Defaults to the cwd. Rejected for archive runs — those use `output_dir` from the config. |
+| `--feed URL_OR_PATH` | Override the feed source. A local path works, which is handy for testing. |
+| `--dry-run` | Resolve and print the plan; download nothing. |
+| `--verify-now` | Re-hash what is on disk instead of trusting size + mtime. |
+| `--no-prune` | An archive run that does not delete the versions it replaces. |
+| `--no-install-aria2` | Fail rather than installing aria2c. |
+| `-v`, `--verbose` | |
 
 `--interval SECONDS` makes an archive run **loop** instead of exiting, for a long-running
 container. Without it the program runs once and exits, which is what you want under cron, a
@@ -85,9 +111,17 @@ set — and the next archive run would prune it straight back out. Mount `/downl
 
 ### `transport_death (code 5)` on a big ISO that was clearly downloading fine
 
-`min_speed` aborted it. That limit is meant to catch a **hung** download, not a slow one — and
-some redirectors (openSUSE's especially) will route you to a slow mirror. Lower `min_speed`, or
-set it to `1K` if you are on a genuinely slow link.
+`min_speed` aborted it — aria2 gives up and, having no other URI to try, reports the unhelpful
+*"No URI available"*.
+
+**If you are on the default (`1K`), this is not a tuning problem.** At that threshold aria2 only
+gives up on a transfer making essentially no progress, so the connection is genuinely dead or the
+mirror has stopped answering. Re-run; the redirectors hand out a different mirror each time.
+
+**If you raised `min_speed`, put it back.** It is a hang detector, not a quality-of-service knob, and
+setting it like a performance floor kills healthy downloads — `50K` did that to openSUSE, and `10K`
+did it to antiX about one run in three, because a connection that is still ramping up sits below that
+for its first few seconds.
 
 ### Everything fails with `INTEGRITY` right after an upstream release
 

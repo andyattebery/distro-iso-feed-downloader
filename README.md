@@ -18,10 +18,20 @@ letting it do its job).
 uv tool install git+https://github.com/andyattebery/distro-iso-feed-downloader
 ```
 
-aria2c is installed for you via your system package manager if it isn't already there. If you
-have no package manager, you'll get the exact command to run instead — aria2 publishes **no
-official prebuilt binary for macOS or Linux**, and a tool whose whole job is verifying
-downloads has no business fetching an unverified binary from a stranger to do the verifying.
+…or don't install it at all. `uvx` runs it straight from the repo:
+
+```sh
+uvx --from git+https://github.com/andyattebery/distro-iso-feed-downloader \
+    distro-iso-feed-download debian:netinst
+```
+
+Append `@1.0.0` to the URL to pin a version. There is also a [container](#docker).
+
+Both of the above run **on your host, so they need `aria2c` there.** It's installed for you via your
+system package manager if it isn't already; if you have no package manager, you get the exact command
+to run instead. (aria2 publishes **no official prebuilt binary for macOS or Linux**, and a tool whose
+whole job is verifying downloads has no business fetching an unverified binary from a stranger to do
+the verifying.) The container ships aria2c already.
 
 ## The three ways to run it
 
@@ -29,6 +39,16 @@ downloads has no business fetching an unverified binary from a stranger to do th
 distro-iso-feed-download                      # 1. maintain the whole configured set
 distro-iso-feed-download --archive KEY        # 2. force-refresh one key that's in the set
 distro-iso-feed-download KEY                  # 3. stateless one-off, any feed key, into cwd
+```
+
+Those are what you *ask for*. How you *spell it* is independent — the same one-off, three ways:
+
+```sh
+distro-iso-feed-download kali:live                                    # installed
+uvx --from git+https://github.com/andyattebery/distro-iso-feed-downloader \
+    distro-iso-feed-download kali:live                                # nothing installed
+docker run --rm -v ./downloads:/downloads \
+    ghcr.io/andyattebery/distro-iso-feed-downloader kali:live         # container
 ```
 
 1. **Archive run.** Every key in `select:`, pruning superseded versions, writing state, into
@@ -60,13 +80,6 @@ In loop mode a **failed run does not exit** (a dead mirror will probably be fine
 exiting would turn `restart: unless-stopped` into a hot loop against it), but a **usage or preflight
 error does** — those will not fix themselves. `SIGTERM` and `Ctrl-C` shut aria2c down and exit within
 a second, keeping the partial file so the next run resumes rather than restarting.
-
-Zero-install, without piping a script into a shell:
-
-```sh
-uvx --from git+https://github.com/andyattebery/distro-iso-feed-downloader \
-    distro-iso-feed-download debian:netinst
-```
 
 ## Docker
 
