@@ -1,9 +1,12 @@
 [project]
 name = "distro-iso-feed-downloader"
-version = "1.0.0"
+# The git tag IS the version -- see [tool.hatch.version]. Nothing to bump by hand.
+dynamic = ["version"]
 description = "Feed-driven downloader that keeps a directory of current Linux/BSD ISOs, using aria2c"
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "httpx>=0.28",
     "ruamel.yaml>=0.18",
@@ -19,8 +22,19 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling", "hatch-vcs"]
 build-backend = "hatchling.build"
+
+# The version comes from `git describe`, so there is exactly one place it lives -- the tag.
+# A copy of the version in a file is a copy of the truth, and copies drift.
+#
+# The Docker build has no .git (it is in .dockerignore), so it passes the version in via
+# SETUPTOOLS_SCM_PRETEND_VERSION, which hatch-vcs honours. The fallback keeps a source
+# tarball or a shallow clone building instead of hard-failing -- but note that CI must
+# still check out with `fetch-depth: 0`, or it would quietly build a 0.0.0 and mislabel it.
+[tool.hatch.version]
+source = "vcs"
+raw-options = { fallback_version = "0.0.0" }
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/distro_iso_feed_downloader"]

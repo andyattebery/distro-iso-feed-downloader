@@ -34,6 +34,7 @@ import contextlib
 import logging
 import re
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -121,7 +122,13 @@ class Outcome:
 
 
 def _terminate(proc: subprocess.Popen) -> None:
-    """aria2 has no --stop-with-process, so an orphaned aria2c is a real failure mode."""
+    """aria2 has no --stop-with-process, so an orphaned aria2c is a real failure mode.
+
+    This signals the aria2c *process*, not its process group -- `start_new_session=True` makes
+    it a group leader, but nothing here calls `killpg`. That is fine because aria2c spawns no
+    children of its own. If it ever did, they would orphan, and this would need to become a
+    `os.killpg(os.getpgid(proc.pid), ...)`.
+    """
     if proc.poll() is not None:
         return
     try:
@@ -138,12 +145,26 @@ def _terminate(proc: subprocess.Popen) -> None:
         pass
 
 
-def run_wave(wave: Wave, *, on_complete=None, poll: float = POLL_SECONDS) -> list[Outcome]:
+def run_wave(
+    wave: Wave,
+    *,
+    on_complete=None,
+    poll: float = POLL_SECONDS,
+    stop: threading.Event | None = None,
+) -> list[Outcome]:
     """Run one aria2c process to completion, reporting each download as it finishes.
 
     `on_complete(job)` fires the moment *that file* is done -- not at batch end. That is what
     the spec wanted from hooks, and we get it without them: a slow torrent cannot hold up the
     verification and placement of a file that finished ten minutes ago.
+
+    `stop` is how `docker stop` (and Ctrl-C, and systemd) actually work. Without it, a SIGTERM
+    arriving mid-download would leave this loop polling until the download finished -- which
+    for a 14 GB ISO is hours -- and Docker would give up after its 10-second grace and SIGKILL
+    us. The `.part` would survive and the next run would resume, so nothing is *lost*, but it
+    is not a shutdown; it is a hang followed by an execution. Checking the event here turns it
+    into a shutdown: tell aria2c to stop, let the `finally:` reap it, and leave the partials
+    for the next run to pick up.
     """
     proc = subprocess.Popen(
         wave.argv,
@@ -158,6 +179,10 @@ def run_wave(wave: Wave, *, on_complete=None, poll: float = POLL_SECONDS) -> lis
     try:
         time.sleep(1.0)  # let the RPC server bind
         while pending:
+            if stop is not None and stop.is_set():
+                log.info("stop requested; shutting aria2c down (partials are kept and resume)")
+                break
+
             if proc.poll() is not None and not _drain(rpc, pending, outcomes, on_complete):
                 # aria2 exited and we cannot ask it anything more. Anything still pending
                 # never reported: treat it as transport death rather than inventing success.
@@ -172,8 +197,14 @@ def run_wave(wave: Wave, *, on_complete=None, poll: float = POLL_SECONDS) -> lis
                 break
 
             _drain(rpc, pending, outcomes, on_complete)
+            # Wait on the event rather than sleeping, so a stop lands within milliseconds
+            # instead of at the end of the poll interval.
             if pending:
-                time.sleep(poll)
+                if stop is not None:
+                    if stop.wait(poll):
+                        continue  # re-check at the top, which breaks
+                else:
+                    time.sleep(poll)
 
         with contextlib.suppress(RpcError):
             rpc.shutdown()
@@ -181,6 +212,11 @@ def run_wave(wave: Wave, *, on_complete=None, poll: float = POLL_SECONDS) -> lis
         _terminate(proc)
         rpc.close()
 
+    # Note what is deliberately absent: when interrupted, the still-pending downloads get NO
+    # outcome at all. They are neither successes nor failures -- they were interrupted, and
+    # their .part files are on disk waiting to resume. Recording them as failures would make an
+    # orderly shutdown look like a broken run, and would trip the transport-fallback logic into
+    # retrying a download that was never actually failing.
     return [outcomes[g] for g in wave.gids if g in outcomes]
 
 

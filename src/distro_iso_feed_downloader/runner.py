@@ -49,11 +49,20 @@ def _now() -> str:
 
 
 class Runner:
-    def __init__(self, cfg: Config | None, state: State, *, output_dir: Path, prune: bool) -> None:
+    def __init__(
+        self,
+        cfg: Config | None,
+        state: State,
+        *,
+        output_dir: Path,
+        prune: bool,
+        stop: threading.Event | None = None,
+    ) -> None:
         self.cfg = cfg
         self.state = state
         self.output_dir = output_dir
         self.prune = prune
+        self.stop = stop
         self.state_dir = cfg.state_dir if cfg else output_dir / ".state"
         self.failures: list[Outcome] = []
         self.placed: list[str] = []
@@ -62,6 +71,10 @@ class Runner:
         # invariant is what it claims to be -- a single-threaded, readable sequence -- rather
         # than two threads mutating the state map and the output directory at once.
         self._finish_lock = threading.Lock()
+
+    @property
+    def _stopping(self) -> bool:
+        return self.stop is not None and self.stop.is_set()
 
     # -- the waves -------------------------------------------------------------------
 
@@ -76,7 +89,13 @@ class Runner:
 
         outcomes = self._wave_pass(plan.jobs, run_dir, client)
 
-        retries = [o for o in outcomes if not o.ok and self._can_fall_back(o)]
+        # Do not start a fallback wave for a run that is being shut down -- the "failures" it
+        # would retry are interrupted downloads, not dead endpoints.
+        retries = (
+            []
+            if self._stopping
+            else [o for o in outcomes if not o.ok and self._can_fall_back(o)]
+        )
         if retries:
             log.info("%d download(s) failed on transport; trying the other way", len(retries))
             fallback = [self._prepare_fallback(o) for o in retries]
@@ -121,7 +140,12 @@ class Runner:
         results: list[Outcome] = []
         with ThreadPoolExecutor(max_workers=len(waves)) as pool:
             futures = [
-                pool.submit(run_wave, w, on_complete=lambda job: self._finish(job, client))
+                pool.submit(
+                    run_wave,
+                    w,
+                    on_complete=lambda job: self._finish(job, client),
+                    stop=self.stop,
+                )
                 for w in waves
             ]
             for f in futures:

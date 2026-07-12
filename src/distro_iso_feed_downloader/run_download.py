@@ -20,7 +20,10 @@ from __future__ import annotations
 import argparse
 import logging
 import shutil
+import signal
 import sys
+import threading
+import time
 from pathlib import Path
 
 import httpx
@@ -74,6 +77,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--verify-now",
         action="store_true",
         help="rehash on-disk artifacts instead of trusting size+mtime",
+    )
+    p.add_argument(
+        "--interval",
+        type=int,
+        metavar="SECONDS",
+        help="run repeatedly, sleeping SECONDS between runs, for a long-running container. "
+        "Without it the program runs once and exits. Archive runs only.",
     )
     p.add_argument("--no-prune", action="store_true", help="archive run without the prune step")
     p.add_argument(
@@ -147,6 +157,105 @@ def main(argv: list[str] | None = None) -> int:
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
 
+    if args.interval is not None:
+        if args.interval < 1:
+            log.error("--interval must be at least 1 second")
+            return EXIT_USAGE
+        if args.key:
+            # A one-off has archive semantics OFF: it writes no state, so it has no record of
+            # what it placed and the fast-path skip can never fire. Looping it would therefore
+            # re-download the same ISO in full, every interval, forever. That is not a thing
+            # anyone wants, so say what they probably meant instead of just refusing.
+            log.error(
+                "--interval applies to archive runs, and %s is a one-off (no state, no prune). "
+                "Looping it would re-download the same ISO every interval. To keep %s current, "
+                "add it to `select:` in the config and run `--archive %s --interval ...`, or "
+                "just `--interval ...` to maintain the whole set.",
+                args.key,
+                args.key,
+                args.key,
+            )
+            return EXIT_USAGE
+
+    stop = threading.Event()
+    _install_signal_handlers(stop)
+
+    # A dry run resolves and prints. Looping that prints the same plan forever and downloads
+    # nothing -- in a container it would simply spin. Honour --dry-run and ignore the timer.
+    if args.interval is None or args.dry_run:
+        if args.dry_run and args.interval is not None:
+            log.info("--dry-run: resolving once and exiting, ignoring --interval")
+        return _once(args, stop)
+
+    return _loop(args, stop)
+
+
+def _install_signal_handlers(stop: threading.Event) -> None:
+    """Make SIGTERM and SIGINT mean "stop", not "die where you stand".
+
+    Without this, Python's default SIGTERM action terminates the process immediately -- so no
+    `finally:` runs, aria2c is never told to stop, and `docker stop` degrades into waiting out
+    the 10-second grace period and then SIGKILL. The .part files survive either way (that is
+    what the resume machinery is for), but a shutdown that relies on being killed is not a
+    shutdown.
+    """
+
+    def handler(signum, _frame):
+        if stop.is_set():
+            # A second Ctrl-C from an impatient human. Honour it.
+            log.warning("second signal; exiting immediately")
+            raise SystemExit(EXIT_OK)
+        log.info(
+            "received %s; finishing up (partials are kept and will resume)",
+            signal.Signals(signum).name,
+        )
+        stop.set()
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+        signal.signal(signal.SIGINT, handler)
+    except ValueError:
+        # signal.signal() only works on the main thread. Someone calling main() from a worker
+        # thread gets no signal handling rather than a crash -- they are not the process, so
+        # process signals were never theirs to catch anyway.
+        log.debug("not on the main thread; no signal handlers installed")
+
+
+def _loop(args: argparse.Namespace, stop: threading.Event) -> int:
+    """Run forever on a timer. For a long-running container.
+
+    A failed iteration does NOT exit: a dead mirror or a stale feed will very likely be fine in
+    an hour, and exiting would turn `restart: unless-stopped` into a hot loop hammering a mirror
+    that is merely having a bad day.
+
+    A usage or preflight error DOES exit, because those do not fix themselves. A container that
+    restart-loops forever on a typo in the config is a worse failure than one that dies loudly.
+    """
+    while not stop.is_set():
+        started = time.monotonic()
+        code = _once(args, stop)
+
+        if code in (EXIT_USAGE, EXIT_PREFLIGHT):
+            log.error("exiting: this will not fix itself on a retry (exit %d)", code)
+            return code
+        if code != EXIT_OK:
+            log.warning("run failed (exit %d); retrying at the next interval", code)
+
+        if stop.is_set():
+            break
+
+        elapsed = time.monotonic() - started
+        delay = max(0.0, args.interval - elapsed)
+        log.info("next run in %ds", int(delay))
+        # Wait on the event, not sleep(): a stop lands in milliseconds instead of at the end
+        # of what may be a 24-hour timer.
+        stop.wait(delay)
+
+    log.info("stopped")
+    return EXIT_OK
+
+
+def _once(args: argparse.Namespace, stop: threading.Event) -> int:
     # The feed is loaded before the config is fully resolved because the one-off validates
     # its key against the feed, not against the config.
     try:
@@ -196,11 +305,13 @@ def main(argv: list[str] | None = None) -> int:
     needs_lock = archive or (cfg is not None and output_dir == cfg.output_dir)
     state_dir = cfg.state_dir if cfg else output_dir / ".state"
 
+    # The lock is taken and released per run, never held across an --interval loop -- otherwise
+    # a `docker exec ... --archive debian:netinst` could never get in between iterations.
     try:
         if needs_lock:
             with DirLock(state_dir):
-                return _run(plan, cfg, state, output_dir, args)
-        return _run(plan, cfg, state, output_dir, args)
+                return _run(plan, cfg, state, output_dir, args, stop)
+        return _run(plan, cfg, state, output_dir, args, stop)
     except LockHeld as e:
         log.error("%s", e)
         return EXIT_LOCKED
@@ -212,6 +323,7 @@ def _run(
     state: state_mod.State,
     output_dir: Path,
     args: argparse.Namespace,
+    stop: threading.Event,
 ) -> int:
     if not plan.jobs:
         log.info("%s", plan.summary())
@@ -225,7 +337,7 @@ def _run(
         return EXIT_PREFLIGHT
 
     run_dir = runner.make_run_dir()
-    r = runner.Runner(cfg, state, output_dir=output_dir, prune=not args.no_prune)
+    r = runner.Runner(cfg, state, output_dir=output_dir, prune=not args.no_prune, stop=stop)
 
     ua = next(iter(plan.jobs)).settings.user_agent
     try:
@@ -235,6 +347,13 @@ def _run(
         if any(j.archive for j in plan.jobs):
             r.save(FEED_SCHEMA)
         shutil.rmtree(run_dir, ignore_errors=True)
+
+    if stop.is_set():
+        # Interrupted, not broken. The pending downloads have no outcome and their .part files
+        # are on disk; reporting a failure here would make an orderly shutdown look like a bad
+        # run, and in --interval mode would log an alarming error on every clean `docker stop`.
+        log.info("placed %d before stopping", len(r.placed))
+        return EXIT_OK
 
     log.info("placed %d, failed %d", len(r.placed), len(r.failures))
     return EXIT_FAILED if failed else EXIT_OK

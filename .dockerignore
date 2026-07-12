@@ -1,0 +1,31 @@
+# The build context is exactly what `uv sync` and hatchling need: pyproject.toml, uv.lock,
+# README.md, LICENSE, and src/. Everything else is noise or, in the case of ISOs, gigabytes.
+#
+# Note .git is excluded even though the version comes from the git tag. hatch-vcs honours
+# SETUPTOOLS_SCM_PRETEND_VERSION, so the Dockerfile takes the version as a build arg instead --
+# no git directory required. See [tool.hatch.version] in pyproject.toml.
+
+.git
+.github
+.venv
+tests
+docs
+config
+
+# Downloaded artifacts, if anyone has ever run the tool in the repo root.
+*.iso
+*.img
+*.img.gz
+*.part
+*.aria2
+*.torrent
+
+__pycache__/
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+dist/
+build/
+*.egg-info/
+.DS_Store

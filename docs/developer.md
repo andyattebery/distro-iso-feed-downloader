@@ -150,13 +150,100 @@ magnets have to be materialised into a `.torrent` first.
 
 ### `min_speed` is a hang detector, not a performance floor
 
-It defaults to `10K`, not something brisk. A real run at `50K` **killed a perfectly good openSUSE
-download**: their redirector hands out a different mirror each time, and a slow one legitimately
-delivered ~17 KB/s — while the same URL had served 20 MB/s minutes earlier.
+It defaults to **`1K`**, and it took two real failures to get there — every time it was set like a
+performance floor, it killed a healthy download:
 
-A long slow download is *normal*, not exceptional: a 14 GB Kali image over a domestic link takes
-hours and must not be murdered for it. This limit exists to free a slot from a download that is
-genuinely **hung**, which is a different thing from slow.
+| Setting | What it broke |
+|---|---|
+| `50K` | **openSUSE.** Their redirector hands out a different mirror each time, and a slow one legitimately delivered ~17 KB/s — while the same URL had served 20 MB/s minutes earlier. |
+| `10K` | **antiX, one run in three.** SourceForge redirects to a fresh mirror per request, and a connection still ramping up sits under 10 KB/s for its first few seconds. aria2 aborts with code 5 and, having no other URI to fall back to, reports the memorably unhelpful *"No URI available"*. |
+
+A long slow download is *normal*: a 14 GB Kali image over a domestic link takes hours and must not be
+murdered for it. The only thing worth aborting is a transfer making essentially no progress at all,
+and `1K` describes that far better than `10K` does. Genuinely dead connections are caught sooner and
+more cheaply by `--connect-timeout` and `--timeout`; this limit exists solely so that a trickling
+socket cannot hold a concurrency slot forever.
+
+**If you are tempted to raise it, don't.** It is not a quality-of-service knob.
+
+## Why Alpine, and why the obvious objection doesn't hold
+
+**81 MB, not 173 MB.** The tempting dismissal — "the image is small next to a 3 GB ISO, so who
+cares" — is invalid, because **they are not on the same disk**. The image lives on the host's system
+volume (a NAS boot SSD, a VM root disk, an SD card); the ISOs live on a separate bulk pool. Comparing
+them measures consumption of two unrelated resources. On the disk the image actually lands on, half
+the size is a real difference.
+
+The usual reasons to avoid musl were checked, not assumed, and none of them apply:
+
+- **There is no compiled Python code in this image.** `find /app/.venv -name '*.so'` returns
+  **nothing** — httpx and ruamel.yaml are pure Python, and `ruamel-yaml-clib` is not even installed.
+  So glibc buys exactly zero here. (This is the whole musl argument, and it evaporates on inspection.)
+- **musl's resolver does not carry the downloads.** aria2 is built with c-ares on Alpine — it reports
+  `Async DNS`, identically to the Debian build — so it bypasses libc DNS entirely for the traffic that
+  matters.
+- **The binaries are the same.** aria2 1.37.0, gpg/gpgv 2.4.x, and a real download (SourceForge
+  redirect chain → sha256 → gpgv over the resulting ISO) verifies end-to-end on the image.
+
+The builder and runtime stages **must share a base**: the venv is copied across, so a glibc builder
+with a musl runtime produces an image that builds cleanly and then cannot start.
+
+## The container, and the two things that fail silently in it
+
+**`gpgv` is a separate Debian package, and `gnupg` does not pull it in** under
+`--no-install-recommends`. `gpgverify.gpg_available()` requires *both* `gpg` and `gpgv`, so omitting
+it does not fail the build or the run — it quietly degrades **every** signature check to
+`UNVERIFIED`, and refuses to place `tails:iso` (which publishes no checksum, so GPG is its only
+integrity check). The Dockerfile names `gpgv` explicitly. This was found by running
+`gpgv --version` in the built image, not by reading the package list.
+
+**aria2c and gpg are preinstalled on purpose.** `install.py` can install aria2c via the system
+package manager, but that path shells out to `apt-get` and needs root — and the container runs as
+an unprivileged user. With aria2c already on `PATH`, that tier never fires.
+
+**`WORKDIR` is `/downloads`, not `/isos`.** A one-off writes to the cwd, takes no lock and writes
+no state. If the cwd were the archive directory, `docker run … kali:live` would drop an ad-hoc ISO
+into the curated set — which the design forbids, and which `reconcile` would then refuse to ever
+clean up (it would see an unknown `.part` and, correctly, leave it alone forever).
+
+**Running as an arbitrary `--user` is safe** only because nothing depends on `$HOME` or on having a
+passwd entry: `gpgverify` always sets an explicit `GNUPGHOME`, and the torrent wave always sets an
+explicit `--dht-file-path`. Both were written that way for other reasons.
+
+## Versioning: the git tag *is* the version
+
+`hatch-vcs`. There is no `version` field in `pyproject.toml` and nothing to bump by hand — tag
+`v1.2.0` and the version is `1.2.0`.
+
+The tempting alternative — `sed` the version into `pyproject.toml` after tagging — drifts
+*structurally*, not by accident: the file is a **copy** of the tag that CI updates afterwards, so the
+image is always built from a checkout still holding the *previous* version. (The sibling
+`network-inventory-manager` does this and is now at tag `0.1.3` with `pyproject.toml` saying
+`0.1.0`.) A copy of a source of truth eventually disagrees with it.
+
+**The Docker build has no `.git`** — it is in `.dockerignore`, and it stays there. `hatch-vcs`
+honours `SETUPTOOLS_SCM_PRETEND_VERSION`, so CI passes the version in as a build arg. A local
+`docker build .` with no arg yields `0.0.0`, which is honest rather than wrong.
+
+**`fetch-depth: 0` on every checkout.** `git describe` needs tags, and GitHub's default shallow
+clone fetches none — so without it the build *succeeds* and silently stamps `0.0.0`. CI asserts the
+version reaches the image rather than trusting it.
+
+## CI
+
+`.github/workflows/ci.yaml`: `version` → `lint` + `test` → `docker` → `github-release`.
+
+**CI installs aria2, and that is not optional.** The integration tests are guarded by
+`skipif shutil.which("aria2c") is None`, so without it they *silently skip* — CI goes green while
+the tests that pin the entire measured aria2 contract never run. A step after the suite asserts they
+**passed** and that nothing **skipped**, so removing the apt line fails loudly instead of quietly
+shrinking the test suite.
+
+**A release fires on a tag push OR a `workflow_dispatch`, and those look nothing alike to
+`github.ref`** — on a dispatch it is `main`, not `refs/tags/…`. Everything keys off a single
+`releasing` output. Writing the obvious `push: startsWith(github.ref, 'refs/tags/')` in the docker
+job would make a manual release build the image, skip the push, and report success. Likewise
+`github-release` must be gated, or every push to `main` runs `gh release create` with `TAG="main"`.
 
 ## Running the tests
 

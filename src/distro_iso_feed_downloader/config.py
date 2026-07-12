@@ -50,12 +50,23 @@ BUILTIN: dict[str, Any] = {
     "segments": 1,  # --split; aria2 defaults to 5, which would segment a donated mirror
     # --lowest-speed-limit. HTTP only -- it does nothing for BitTorrent.
     #
-    # Tuned down from 50K after a real run killed a perfectly good openSUSE download. Their
-    # redirector hands out a different mirror each time, and a slow one legitimately delivers
-    # ~17 KB/s; the same URL had served 20 MB/s minutes earlier. This limit is meant to catch a
-    # download that is *hung*, not one that is merely slow -- §6 of the spec is explicit that a
-    # long slow download is normal and must not be murdered. 10K still frees a stuck slot.
-    "min_speed": "10K",
+    # This is a HANG detector, not a performance floor, and every time it has been set like a
+    # performance floor it has killed a healthy download:
+    #
+    #   50K -> murdered openSUSE. Their redirector hands out a different mirror each time, and a
+    #          slow one legitimately delivers ~17 KB/s (the same URL had served 20 MB/s minutes
+    #          earlier).
+    #   10K -> murdered antiX, intermittently -- about one run in three. SourceForge redirects to
+    #          a fresh mirror per request, and a connection that is still ramping up sits under
+    #          10 KB/s for the first few seconds. aria2 aborts with code 5 and, having no other
+    #          URI to fall back to, reports "No URI available".
+    #
+    # A long slow download is *normal* -- a 14 GB image over a domestic link takes hours and must
+    # not be killed for it. The only thing worth aborting is a transfer making essentially no
+    # progress at all, and 1 KB/s is a much better description of that than 10. Genuinely dead
+    # connections are caught sooner and more cheaply by --connect-timeout and --timeout anyway;
+    # this exists solely so a trickling socket cannot hold a slot forever.
+    "min_speed": "1K",
     "stall_seconds": 1800,  # --bt-stop-timeout    (torrent only; the BT stall-abort)
     "max_retries": 2,  # --max-tries
     "retry_wait": 15,

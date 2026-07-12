@@ -13,6 +13,16 @@ Selection is a filter and archive-semantics is a flag; they compose. There is no
 Useful flags: `--dry-run` (resolve and print, download nothing), `--verify-now` (re-hash
 instead of trusting size+mtime), `--no-prune`, `--no-install-aria2`, `-v`.
 
+`--interval SECONDS` makes an archive run **loop** instead of exiting, for a long-running
+container. Without it the program runs once and exits, which is what you want under cron, a
+systemd timer, or a k8s CronJob. It is refused with a one-off `KEY` — repeating a deliberate
+one-shot download on a timer is meaningless.
+
+In loop mode: a **failed run does not exit** (a dead mirror will probably be fine tomorrow, and
+exiting would turn `restart: unless-stopped` into a hot loop against it), but a **usage or
+preflight error does** (those will not fix themselves). `SIGTERM`/`Ctrl-C` shuts aria2c down and
+exits within a second — the partial file is kept, so the next run resumes rather than restarting.
+
 Exit codes: `0` all placed or already current · `1` something failed · `2` usage or config
 error · `3` another run holds the lock · `4` preflight failed.
 
@@ -34,7 +44,7 @@ Every knob, and the aria2 flag it becomes.
 | `max_concurrent_files` | `3` | → `-j`. A slow file occupies one slot, not the batch. |
 | `per_host` | `1` | → `--max-connection-per-server`. Politeness to donated mirrors. |
 | `segments` | `1` | → `--split`. **aria2 defaults to 5** — this is what actually turns segmentation off. |
-| `min_speed` | `10K` | → `--lowest-speed-limit`. A **hang detector, not a performance floor** — a legitimately slow mirror can deliver 17 KB/s and must not be killed for it. **HTTP only**; it does nothing for BitTorrent. |
+| `min_speed` | `1K` | → `--lowest-speed-limit`. A **hang detector, not a performance floor.** Set it like a floor and it kills healthy downloads: 50K murdered openSUSE, 10K murdered antiX one run in three. **HTTP only**; it does nothing for BitTorrent. |
 | `stall_seconds` | `1800` | → `--bt-stop-timeout`. The **torrent** stall-abort. |
 | `max_retries` | `2` | → `--max-tries`. |
 | `retry_wait` | `15` | → `--retry-wait`. |
@@ -60,6 +70,18 @@ Those 21 entries are hosted on SourceForge, which **rejects aria2's default User
 page, which would land on disk named `.iso`. The checksum eventually catches it — as a
 confusing integrity failure. Use a neutral product token. The config loader warns you if you
 set something browser-shaped.
+
+### `Permission denied` writing to `/isos` (Docker)
+
+The image runs as **uid 1000**. If your host directory is owned by someone else, either
+`chown 1000:1000 /srv/isos`, or run with `--user "$(id -u):$(id -g)"`.
+
+### A one-off in Docker didn't land where I expected
+
+It lands in `/downloads`, not `/isos`. That is deliberate: a one-off takes no lock and writes no
+state, so letting it write into the archive directory would drop an ad-hoc ISO into the curated
+set — and the next archive run would prune it straight back out. Mount `/downloads` to pick it up:
+`-v ./downloads:/downloads`.
 
 ### `transport_death (code 5)` on a big ISO that was clearly downloading fine
 

@@ -40,12 +40,78 @@ distro-iso-feed-download KEY                  # 3. stateless one-off, any feed k
    or `-o`. Dropping an ad-hoc ISO into the curated set would pollute it, and the next archive
    run would prune it back out — a confusing way to lose a file.
 
+### Once, or on a timer
+
+By default the program **runs once and exits**, which is what you want under cron, a systemd timer,
+or a Kubernetes CronJob — and the exit code tells you what happened (`0` all current · `1` something
+failed · `2` usage/config · `3` another run holds the lock · `4` preflight).
+
+`--interval SECONDS` makes an **archive** run loop instead, for a long-running container:
+
+```sh
+distro-iso-feed-download --interval 86400              # refresh the set once a day, forever
+distro-iso-feed-download --archive debian:netinst --interval 3600
+```
+
+It is a modifier on the two archive forms, not a fourth way to run — and it is refused with a
+one-off `KEY`, because repeating a deliberate one-shot download on a timer means nothing.
+
+In loop mode a **failed run does not exit** (a dead mirror will probably be fine tomorrow, and
+exiting would turn `restart: unless-stopped` into a hot loop against it), but a **usage or preflight
+error does** — those will not fix themselves. `SIGTERM` and `Ctrl-C` shut aria2c down and exit within
+a second, keeping the partial file so the next run resumes rather than restarting.
+
 Zero-install, without piping a script into a shell:
 
 ```sh
 uvx --from git+https://github.com/andyattebery/distro-iso-feed-downloader \
     distro-iso-feed-download debian:netinst
 ```
+
+## Docker
+
+```sh
+docker run --rm \
+  -u "$(id -u):$(id -g)" \
+  -v /srv/isos:/isos \
+  -v ./downloader.yaml:/config/downloader.yaml:ro \
+  ghcr.io/andyattebery/distro-iso-feed-downloader \
+  -c /config/downloader.yaml
+```
+
+Or long-running, refreshing daily:
+
+```yaml
+# compose.yaml
+services:
+  isos:
+    image: ghcr.io/andyattebery/distro-iso-feed-downloader
+    restart: unless-stopped
+    user: "1000:1000"
+    command: ["-c", "/config/downloader.yaml", "--interval", "86400"]
+    volumes:
+      - /srv/isos:/isos
+      - ./downloader.yaml:/config/downloader.yaml:ro
+```
+
+`--interval` makes the container loop instead of exiting. A failed run doesn't kill the container
+(a mirror having a bad day will be fine tomorrow), but a config error does — a container that
+restart-loops on a typo is worse than one that dies loudly. `docker stop` shuts aria2c down cleanly
+and keeps the partial file, so the next run resumes rather than restarting.
+
+Three volumes, and the split between the first two matters:
+
+| Path | What |
+|---|---|
+| `/isos` | the archive — ISOs, state, the lock. Set `output_dir: /isos` in your config. |
+| `/downloads` | where a **one-off** lands (`docker run … kali:live`). Kept separate so an ad-hoc ISO never pollutes the curated set. |
+| `/config` | your `downloader.yaml`. |
+
+**The image runs as uid 1000.** If your host directory is owned by someone else, either
+`chown 1000:1000 /srv/isos` or pass `--user "$(id -u):$(id -g)"` as above.
+
+BitTorrent works without publishing a port (DHT and outbound connections are unaffected), just with
+a thinner swarm. If you care: `-p 6881:6881/tcp -p 6881:6881/udp`.
 
 ## Configuration
 
