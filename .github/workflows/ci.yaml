@@ -133,7 +133,10 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
 
+      # QEMU exists solely to emulate arm64. Non-release builds are amd64-only (native), so
+      # setting it up there is pure waste.
       - uses: docker/setup-qemu-action@v4
+        if: needs.version.outputs.releasing == 'true'
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
@@ -144,18 +147,50 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Build on EVERY push and PR: a broken Dockerfile should fail the pull request, not the
-      # release. Push only when actually releasing -- and note `releasing`, not a ref check:
-      # `push: startsWith(github.ref, 'refs/tags/')` would make a workflow_dispatch release build
-      # the image, skip the push, and report success.
+      # release. A tag is the one thing that is expensive to redo -- discovering the break after
+      # cutting v1.2.0 means deleting a tag or burning a version number.
+      #
+      # Push only when actually releasing -- and note this keys off `releasing`, not a ref check.
+      # `push: startsWith(github.ref, 'refs/tags/')` is the obvious thing to write and it would
+      # make a workflow_dispatch release build the image, skip the push, and report success.
+      #
+      # `load: true` on non-release runs so the image is in the local daemon for the smoke test
+      # below. (It is incompatible with a multi-platform build, hence the condition.)
       - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: ${{ needs.version.outputs.releasing == 'true' && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           push: ${{ needs.version.outputs.releasing == 'true' }}
+          load: ${{ needs.version.outputs.releasing != 'true' }}
           build-args: VERSION=${{ needs.version.outputs.version }}
           tags: ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # A successful `docker build` does NOT mean the image works, and the gap is not theoretical:
+      # an image missing gpgv builds cleanly, runs cleanly, and then silently degrades every
+      # signature check to UNVERIFIED. Nothing fails -- it just quietly stops verifying. Assert
+      # the things whose absence is invisible.
+      - name: Smoke-test the image
+        if: needs.version.outputs.releasing != 'true'
+        env:
+          REF: ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # The binaries must be present -- install.py cannot apt-get them as a non-root user.
+          docker run --rm --entrypoint sh "$REF" -c 'aria2c -v >/dev/null && gpg --version >/dev/null && gpgv --version >/dev/null'
+          # And the code must AGREE that they are usable, which is the check that actually gates
+          # signature verification at runtime.
+          docker run --rm --entrypoint python "$REF" -c '
+          import sys
+          from distro_iso_feed_downloader import gpgverify, install
+          assert install.find(), "aria2c not on PATH"
+          assert gpgverify.gpg_available(), "gpg/gpgv unusable -> every signature silently UNVERIFIED"
+          print("ok")'
+          # It must not run as root.
+          test "$(docker run --rm --entrypoint id "$REF" -u)" = "1000"
+          # And --help must work, i.e. the console script and the venv actually resolve.
+          docker run --rm "$REF" --help >/dev/null
 
       # Retag the existing manifest list rather than rebuilding it -- that keeps the multi-arch
       # index intact, and costs nothing. Pre-releases never become :latest.

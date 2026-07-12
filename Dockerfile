@@ -67,11 +67,13 @@ LABEL org.opencontainers.image.title="distro-iso-feed-downloader" \
 # keys and fingerprints, gpgv does the actual verification against the ISO, and
 # gpgverify.gpg_available() requires both to be present.
 #
-# `gpgv` is named explicitly on purpose. On Debian it is a separate package that `gnupg` does not
-# pull in under --no-install-recommends, and omitting it fails *silently*: the build works, the
-# run works, and every signature check quietly degrades to UNVERIFIED while tails:iso (which
-# publishes no checksum, so GPG is its only integrity check) is refused. Naming it costs nothing
-# and removes the trap on any base image.
+# `gpgv` is named explicitly even though Alpine's `gnupg` happens to pull it in, because the
+# failure mode when it is absent is *silent* and the dependency is not ours to rely on: the image
+# builds, the container runs, and every signature check quietly degrades to UNVERIFIED -- while
+# tails:iso, which publishes no checksum and so has GPG as its only integrity check, is refused
+# outright. (On Debian slim this bites for real: `gnupg` does NOT pull gpgv in under
+# --no-install-recommends. That is how the bug was found.) Naming it costs nothing and does not
+# depend on a transitive dependency staying put.
 RUN apk add --no-cache aria2 gnupg gpgv ca-certificates
 
 # uid/gid 1000 so a bind mount owned by a typical desktop user just works. Anyone else runs
