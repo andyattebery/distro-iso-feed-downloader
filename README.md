@@ -8,9 +8,10 @@ them atomically, and deletes the versions they replace. **aria2c does the byte-m
 is the selection, verification and placement layer around it.
 
 It is deliberately **not** a download manager, **not** a Ventoy syncer (the output is just a
-directory; rsync it yourself), and **not** a mirror-selection layer (the feed's `download_url`
-is already a redirector, and a client-side GeoIP guess in 2026 would be strictly worse than
-letting it do its job).
+directory; [distro-iso-feed-copy](https://github.com/andyattebery/distro-iso-feed-copy) keeps a USB
+drive current from it), and **not** a mirror-selection layer (the feed's `download_url` is already a
+redirector, and a client-side GeoIP guess in 2026 would be strictly worse than letting it do its
+job).
 
 ## Install
 

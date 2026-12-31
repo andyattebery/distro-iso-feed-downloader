@@ -29,7 +29,7 @@ from pathlib import Path
 import httpx
 
 from . import config as config_mod
-from . import install, preflight, runner
+from . import hook, install, preflight, runner
 from . import plan as plan_mod
 from . import state as state_mod
 from .config import Config, ConfigError, Settings, defaults_only
@@ -310,11 +310,22 @@ def _once(args: argparse.Namespace, stop: threading.Event) -> int:
     try:
         if needs_lock:
             with DirLock(state_dir):
-                return _run(plan, cfg, state, output_dir, args, stop)
-        return _run(plan, cfg, state, output_dir, args, stop)
+                code, placed = _run(plan, cfg, state, output_dir, args, stop)
+        else:
+            code, placed = _run(plan, cfg, state, output_dir, args, stop)
     except LockHeld as e:
         log.error("%s", e)
         return EXIT_LOCKED
+
+    # Down here, and not in _run, because the lock has to be free: the hook may well start
+    # something that wants it.
+    if archive and cfg and cfg.hook and placed and not stop.is_set():
+        ok = hook.run(cfg.hook, placed, stop)
+        if stop.is_set():
+            return EXIT_OK
+        if not ok:
+            return EXIT_FAILED
+    return code
 
 
 def _run(
@@ -324,17 +335,18 @@ def _run(
     output_dir: Path,
     args: argparse.Namespace,
     stop: threading.Event,
-) -> int:
+) -> tuple[int, list[str]]:
+    """The exit code, and the names of what was placed."""
     if not plan.jobs:
         log.info("%s", plan.summary())
-        return EXIT_OK
+        return EXIT_OK, []
 
     try:
         aria2c = install.ensure(allow_install=not args.no_install_aria2)
         preflight.check(aria2c, plan.jobs)
     except (install.Aria2Missing, preflight.PreflightError) as e:
         log.error("%s", e)
-        return EXIT_PREFLIGHT
+        return EXIT_PREFLIGHT, []
 
     run_dir = runner.make_run_dir()
     r = runner.Runner(cfg, state, output_dir=output_dir, prune=not args.no_prune, stop=stop)
@@ -353,10 +365,10 @@ def _run(
         # are on disk; reporting a failure here would make an orderly shutdown look like a bad
         # run, and in --interval mode would log an alarming error on every clean `docker stop`.
         log.info("placed %d before stopping", len(r.placed))
-        return EXIT_OK
+        return EXIT_OK, r.placed
 
     log.info("placed %d, failed %d", len(r.placed), len(r.failures))
-    return EXIT_FAILED if failed else EXIT_OK
+    return EXIT_FAILED if failed else EXIT_OK, r.placed
 
 
 if __name__ == "__main__":

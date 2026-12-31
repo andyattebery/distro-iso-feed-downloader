@@ -106,6 +106,22 @@ def test_int_is_not_a_bool():
         cfg("output_dir: /x\nselect:\n  a:b:\n    prune: 1\n")
 
 
+def test_there_is_no_hook_by_default():
+    assert cfg(BASE).hook == ()
+
+
+def test_a_hook_is_a_list_of_strings():
+    c = cfg(BASE + 'hook: ["touch", "/hook/request"]\n')
+    assert c.hook == ("touch", "/hook/request")
+
+
+@pytest.mark.parametrize("value", ["touch /hook/request", "[]", "", "[sleep, 60]"])
+def test_any_other_hook_is_an_error(value):
+    """There is no shell to split a string, and an empty hook is one somebody forgot to fill in."""
+    with pytest.raises(ConfigError, match="`hook` must be a non-empty list of strings"):
+        cfg(BASE + f"hook: {value}\n")
+
+
 def test_browser_user_agent_is_warned_about(caplog):
     """SourceForge serves an HTML page instead of the ISO to browser agents.
 

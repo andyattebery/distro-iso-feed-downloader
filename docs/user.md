@@ -61,6 +61,7 @@ Every knob, and the aria2 flag it becomes.
 | `output_dir` | *(required)* | Where ISOs land. The `.part` files live here too — that is what makes the final rename atomic. |
 | `state_dir` | `<output_dir>/.state` | `state.json`, the parts sidecar, the torrent cache, the lock. |
 | `feed_url` | the public feed | Override the feed source. |
+| `hook` | *(none)* | A command to run after a run that placed something. See [below](#running-something-after-a-download). |
 | `user_agent` | a product token | **Load-bearing.** → `--user-agent` and every httpx request. See below. |
 | `preferred_download_method` | `http` | `http` or `torrent`. Only consulted when the entry supports both. |
 | `prune` | `true` | Delete the version this one replaces — after placement, never before. |
@@ -84,6 +85,37 @@ built-in defaults  →  defaults:  →  distros.<distro>:  →  select["distro:v
 
 A typo in a knob name is an error, not a shrug — the failure mode of a lenient config loader
 is an archive quietly missing an ISO that nobody notices for six months.
+
+## Running something after a download
+
+`hook` is a command, as a list of strings. It runs after an archive run that placed at least one
+ISO — once per run, not once per file:
+
+```yaml
+hook: ["systemctl", "start", "--no-block", "my-copy.service"]
+```
+
+* **No shell runs it**, so `~`, `*` and `|` mean nothing. If you need them, name the shell:
+  `["sh", "-c", "…"]`.
+* `DISTRO_ISO_PLACED` holds the names of what was placed, separated by spaces: `arch:iso debian:netinst`.
+* `state.json` is already written, and the lock is released.
+* It does not run after a one-off, a `--dry-run`, a run that placed nothing, or a run that was stopped.
+* If it cannot be started, or exits non-zero, that is logged and the run exits with `1`. **It is not
+  repeated**: the ISO is in place, so the next run finds nothing to do, and only the next ISO that is
+  placed runs the hook again. So let it start something that catches up by itself, not something that
+  has to hear about every ISO.
+* The run waits for it. A stop ends it too: `SIGTERM`, and `SIGKILL` 10 seconds later.
+
+**In a container** the hook runs inside the container, where it cannot start anything on the host.
+Let it leave a file in a mounted folder (`-v ./hook:/hook`), and have the host watch for that file,
+for example with a systemd path unit:
+
+```yaml
+hook: ["touch", "/hook/request"]
+```
+
+[distro-iso-feed-copy](https://github.com/andyattebery/distro-iso-feed-copy), which keeps the ISOs on
+a USB drive current, has the units for both ways in its README.
 
 ## Troubleshooting
 

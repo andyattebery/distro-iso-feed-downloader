@@ -125,6 +125,7 @@ class Config:
     state_dir: Path
     feed_url: str | None
     select: dict[str, Settings]
+    hook: tuple[str, ...]
 
     def settings_for(self, key: str) -> Settings | None:
         return self.select.get(key)
@@ -174,11 +175,11 @@ def parse(doc: Any, *, source: str = "config") -> Config:
     if not isinstance(doc, dict):
         raise ConfigError(f"{source}: top level must be a mapping")
 
-    top = {"output_dir", "state_dir", "feed_url", "defaults", "distros", "select"}
+    top = {"output_dir", "state_dir", "feed_url", "hook", "defaults", "distros", "select"}
     if unknown := set(doc) - top:
         raise ConfigError(
             f"{source}: unknown top-level key(s) {sorted(unknown)}. Expected: output_dir, "
-            f"state_dir, feed_url, defaults, distros, select"
+            f"state_dir, feed_url, hook, defaults, distros, select"
         )
 
     if "output_dir" not in doc:
@@ -187,6 +188,15 @@ def parse(doc: Any, *, source: str = "config") -> Config:
     state_dir = (
         Path(str(doc["state_dir"])).expanduser() if doc.get("state_dir") else output_dir / ".state"
     )
+
+    hook = doc.get("hook", [])
+    if "hook" in doc and not (
+        isinstance(hook, list) and hook and all(isinstance(arg, str) for arg in hook)
+    ):
+        raise ConfigError(
+            f"{source}: `hook` must be a non-empty list of strings, such as "
+            f'["touch", "/hook/request"], got {hook!r}'
+        )
 
     defaults = doc.get("defaults") or {}
     _check_layer(defaults, f"{source}: defaults")
@@ -224,6 +234,7 @@ def parse(doc: Any, *, source: str = "config") -> Config:
         state_dir=state_dir,
         feed_url=doc.get("feed_url"),
         select=resolved,
+        hook=tuple(str(arg) for arg in hook),
     )
 
 

@@ -1,6 +1,10 @@
 # Copy to config/downloader.yaml and edit.
 output_dir: /srv/isos
 
+# A command to run after a run that placed a new ISO: docs/user.md, "Running something after a
+# download".
+# hook: ["systemctl", "start", "--no-block", "my-copy.service"]
+
 defaults:
   # HTTP by default: torrent failure modes (thin swarm, no peers, slow ramp) are
   # unpredictable and are better opted into than inflicted.
